@@ -114,7 +114,7 @@ jobs:
           docker cp monitoring/ci/load.py monitoring-demo:/tmp/load.py
           docker compose -f monitoring/compose.yml exec -T -d demo python /tmp/load.py
           echo "load started at $(date -u +%H:%M:%SZ)"
-          sleep 40
+          sleep 75
           docker stats --no-stream monitoring-demo | tee artifacts/12-docker-stats-during.txt
           bash monitoring/ci/collect.sh during
           python3 monitoring/ci/capture.py during

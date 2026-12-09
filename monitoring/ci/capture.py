@@ -4,6 +4,7 @@
 The CI runner plays the role of the lab VM: all services listen on loopback.
 Usage: python capture.py <phase>
 """
+import json
 import os
 import sys
 from urllib.parse import quote
@@ -42,12 +43,33 @@ QUERIES = {
 
 
 async def grafana_login(page):
-    # API login is stable across Grafana UI redesigns and shares the browser cookie jar.
+    # Grafana exposes POST /login for both JSON and form clients; the JSON form is
+    # the documented one and shares the browser cookie jar with this context.
     response = await page.request.post(
-        f"{GRAFANA}/login", form={"user": USER, "password": PASSWORD}
+        f"{GRAFANA}/login",
+        data=json.dumps({"user": USER, "password": PASSWORD}),
+        headers={"Content-Type": "application/json"},
     )
-    if response.status not in (200, 302):
-        raise SystemExit(f"Grafana API login failed: {response.status} {await response.text()}")
+    if response.status == 200:
+        return
+
+    # Fallback: drive the login form, whose field names are stable across releases.
+    await page.goto(f"{GRAFANA}/login", wait_until="domcontentloaded")
+    await page.wait_for_timeout(2500)
+    if "/login" not in page.url:
+        return
+    user = page.locator('input[name="user"]')
+    if await user.count() == 0:
+        user = page.locator('input[type="text"]').first
+    await user.fill(USER)
+    password = page.locator('input[name="password"]')
+    if await password.count() == 0:
+        password = page.locator('input[type="password"]').first
+    await password.fill(PASSWORD)
+    await page.locator('button[type="submit"]').first.click()
+    await page.wait_for_timeout(6000)
+    if "/login" in page.url:
+        raise SystemExit(f"Grafana login failed, url={page.url}")
 
 
 async def grafana_shots(page):
