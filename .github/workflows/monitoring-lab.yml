@@ -1,0 +1,223 @@
+name: Monitoring stack validation
+
+# Адаптация окружения: локальной VM нет, поэтому GitHub-hosted runner
+# ubuntu-24.04 играет роль devops-vm, а все службы слушают loopback.
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/monitoring]
+
+permissions:
+  contents: read
+
+jobs:
+  monitoring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PROM: http://127.0.0.1:9090
+      GRAFANA: http://127.0.0.1:3000
+
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/monitoring
+
+      - name: Host and Docker inventory
+        run: |
+          set -eo pipefail
+          mkdir -p artifacts
+          {
+            echo "== uname =="; uname -a
+            echo "== nproc =="; nproc
+            echo "== docker =="; docker version
+            echo "== compose =="; docker compose version
+            echo "== memory =="; free -h
+            echo "== disk =="; df -h /
+            echo "== ports before =="
+            sudo ss -tlnp | grep -E ':(3000|9090|9100|18080)\b' || echo "monitoring ports are free"
+            echo "== kmsg =="; ls -l /dev/kmsg || true
+          } 2>&1 | tee artifacts/01-host-inventory.txt
+
+      - name: Validate compose and Prometheus configuration
+        run: |
+          set -eo pipefail
+          docker compose -f monitoring/compose.yml config -q
+          docker compose -f monitoring/compose.yml config > artifacts/02-compose-resolved.yml
+          docker compose -f monitoring/compose.yml run --rm --no-deps \
+            --entrypoint /bin/promtool prometheus \
+            check config /etc/prometheus/prometheus.yml 2>&1 | tee artifacts/03-promtool.txt
+
+      - name: Start monitoring stack
+        run: |
+          set -eo pipefail
+          docker compose -f monitoring/compose.yml up -d 2>&1 | tee artifacts/04-compose-up.txt
+          docker compose -f monitoring/compose.yml ps | tee artifacts/05-compose-ps.txt
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9090/-/ready >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:9090/-/ready | tee artifacts/06-prometheus-ready.txt
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:3000/api/health | tee artifacts/07-grafana-health.txt
+          echo "== listening ports =="
+          sudo ss -tlnp | grep -E ':(3000|9090|9100|18080)\b' | tee artifacts/08-ports.txt
+
+      - name: Change Grafana admin password
+        run: |
+          set -eo pipefail
+          NEW_PASS="$(openssl rand -hex 16)"
+          echo "::add-mask::$NEW_PASS"
+          echo "GRAFANA_PASS=$NEW_PASS" >> "$GITHUB_ENV"
+          curl -fsS -u admin:admin -X PUT \
+            -H "Content-Type: application/json" \
+            --data "{\"oldPassword\":\"admin\",\"newPassword\":\"$NEW_PASS\"}" \
+            http://127.0.0.1:3000/api/user/password | jq -c .
+          echo "Grafana password changed; the new value is masked and not stored."
+
+      - name: Create dashboard in Grafana and export JSON
+        run: |
+          set -eo pipefail
+          jq -n --slurpfile d monitoring/dashboard.json \
+            '{dashboard: $d[0], overwrite: true, message: "PR14 monitoring dashboard"}' \
+            > /tmp/dashboard-request.json
+          curl -fsS -u "admin:$GRAFANA_PASS" -H "Content-Type: application/json" \
+            --data @/tmp/dashboard-request.json \
+            http://127.0.0.1:3000/api/dashboards/db \
+            | tee artifacts/09-dashboard-created.json
+          curl -fsS -u "admin:$GRAFANA_PASS" \
+            http://127.0.0.1:3000/api/dashboards/uid/devops-vm \
+            | jq '.dashboard' > artifacts/10-dashboard-export.json
+          docker compose -f monitoring/compose.yml ps | tee -a artifacts/05-compose-ps.txt
+
+      - name: Install screenshot tooling
+        run: |
+          set -eo pipefail
+          python3 -m pip install --quiet playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Baseline measurements
+        run: |
+          set -eo pipefail
+          sleep 75
+          bash monitoring/ci/collect.sh baseline
+          python3 monitoring/ci/capture.py baseline
+          docker stats --no-stream | tee artifacts/11-docker-stats-baseline.txt
+
+      - name: Controlled load - 64 MiB and two CPU-bound minutes
+        run: |
+          set -eo pipefail
+          docker cp monitoring/ci/load.py monitoring-demo:/tmp/load.py
+          docker compose -f monitoring/compose.yml exec -T -d demo python /tmp/load.py
+          echo "load started at $(date -u +%H:%M:%SZ)"
+          sleep 40
+          docker stats --no-stream monitoring-demo | tee artifacts/12-docker-stats-during.txt
+          bash monitoring/ci/collect.sh during
+          python3 monitoring/ci/capture.py during
+          echo "load step finished at $(date -u +%H:%M:%SZ)"
+
+      - name: Measurements after load
+        run: |
+          set -eo pipefail
+          sleep 150
+          bash monitoring/ci/collect.sh after
+          python3 monitoring/ci/capture.py after
+          docker stats --no-stream | tee artifacts/13-docker-stats-after.txt
+
+      - name: Incident - stop node-exporter and measure outage
+        run: |
+          set -eo pipefail
+          docker compose -f monitoring/compose.yml stop node-exporter 2>&1 | tee artifacts/14-stop-node-exporter.txt
+          docker compose -f monitoring/compose.yml ps -a | tee artifacts/15-compose-ps-incident.txt
+          sleep 50
+          bash monitoring/ci/collect.sh incident
+          python3 monitoring/ci/capture.py incident
+          curl -fsS -G http://127.0.0.1:9090/api/v1/targets \
+            | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health) \(.lastError // "")"' \
+            | tee artifacts/16-targets-incident.txt
+
+      - name: Recovery - start node-exporter again
+        run: |
+          set -eo pipefail
+          docker compose -f monitoring/compose.yml start node-exporter 2>&1 | tee artifacts/17-start-node-exporter.txt
+          sleep 70
+          bash monitoring/ci/collect.sh restored
+          python3 monitoring/ci/capture.py restored
+          curl -fsS -G http://127.0.0.1:9090/api/v1/targets \
+            | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health)"' \
+            | tee artifacts/18-targets-restored.txt
+
+      - name: Persistence - down and up without volumes removal
+        run: |
+          set -eo pipefail
+          docker compose -f monitoring/compose.yml down 2>&1 | tee artifacts/19-compose-down.txt
+          docker compose -f monitoring/compose.yml up -d 2>&1 | tee artifacts/20-compose-up-again.txt
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9090/-/ready >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:9090/-/ready > artifacts/21-ready-after-restart.txt
+          curl -fsS -u "admin:$GRAFANA_PASS" http://127.0.0.1:3000/api/user \
+            | jq -r '"grafana login after restart: \(.login)"' | tee artifacts/22-password-persisted.txt
+          curl -fsS -u "admin:$GRAFANA_PASS" \
+            http://127.0.0.1:3000/api/dashboards/uid/devops-vm \
+            | jq -r '"dashboard after restart: \(.dashboard.title)"' | tee artifacts/23-dashboard-persisted.txt
+          curl -fsS -G http://127.0.0.1:9090/api/v1/query \
+            --data-urlencode 'query=count_over_time(up{job="node"}[1h])' \
+            | jq -r '"node samples in the last hour: \(.data.result[0].value[1])"' \
+            | tee artifacts/24-history-persisted.txt
+          docker volume ls | grep devops-monitoring | tee artifacts/25-volumes.txt
+          docker compose -f monitoring/compose.yml ps | tee artifacts/26-compose-ps-after-restart.txt
+          sleep 45
+          bash monitoring/ci/collect.sh after-restart
+          python3 monitoring/ci/capture.py after-restart
+
+      - name: Final state and stop stack
+        if: always()
+        run: |
+          set +e
+          docker compose -f monitoring/compose.yml ps | tee artifacts/27-compose-ps-final.txt
+          sudo ss -tlnp | grep -E ':(3000|9090|9100|18080)\b' | tee artifacts/28-ports-final.txt
+          docker stats --no-stream | tee artifacts/29-docker-stats-final.txt
+          docker compose -f monitoring/compose.yml logs --no-color > artifacts/31-compose-logs.txt 2>&1
+          docker compose -f monitoring/compose.yml down 2>&1 | tee artifacts/30-compose-down-final.txt
+          exit 0
+
+      - name: Mask secrets in collected configs
+        if: always()
+        run: |
+          set +e
+          mkdir -p artifacts/config
+          cp monitoring/compose.yml monitoring/prometheus.yml monitoring/datasources.yml monitoring/dashboard.json artifacts/config/
+          if [ -f artifacts/10-dashboard-export.json ]; then
+            cp artifacts/10-dashboard-export.json artifacts/config/dashboard-export.json
+          fi
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitoring-evidence-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Monitoring lab recap"
+            for f in artifacts/promql-*-summary.txt artifacts/*persisted*.txt artifacts/16-targets-incident.txt artifacts/18-targets-restored.txt; do
+              [ -f "$f" ] || continue
+              echo "### $(basename "$f")"
+              sed -n '1,40p' "$f"
+              echo
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
