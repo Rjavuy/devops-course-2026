@@ -55,6 +55,14 @@ services:
       - /dev/disk:/dev/disk:ro
     devices:
       - /dev/kmsg:/dev/kmsg
+    # Образ проверяет localhost:8080; служба слушает только 127.0.0.1:18080,
+    # поэтому healthcheck явно нацелен на фактический loopback-адрес.
+    healthcheck:
+      test: ["CMD-SHELL", "wget --quiet --tries=1 --spider http://127.0.0.1:18080/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     restart: unless-stopped
 
   demo:

@@ -170,6 +170,9 @@ jobs:
           curl -fsS -u "admin:$GRAFANA_PASS" \
             http://127.0.0.1:3000/api/dashboards/uid/devops-vm \
             | jq -r '"dashboard after restart: \(.dashboard.title)"' | tee artifacts/23-dashboard-persisted.txt
+          curl -fsS -u "admin:$GRAFANA_PASS" \
+            http://127.0.0.1:3000/api/dashboards/uid/devops-vm \
+            | jq -r '"panels after restart: \(.dashboard.panels | length)"' | tee artifacts/23b-panels-persisted.txt
           curl -fsS -G http://127.0.0.1:9090/api/v1/query \
             --data-urlencode 'query=count_over_time(up{job="node"}[1h])' \
             | jq -r '"node samples in the last hour: \(.data.result[0].value[1])"' \
@@ -187,6 +190,11 @@ jobs:
           docker compose -f monitoring/compose.yml ps | tee artifacts/27-compose-ps-final.txt
           sudo ss -tlnp | grep -E ':(3000|9090|9100|18080)\b' | tee artifacts/28-ports-final.txt
           docker stats --no-stream | tee artifacts/29-docker-stats-final.txt
+          END=$(date +%s); START=$((END - 5400))
+          curl -fsS -G http://127.0.0.1:9090/api/v1/query_range \
+            --data-urlencode 'query=up' \
+            --data-urlencode "start=$START" --data-urlencode "end=$END" \
+            --data-urlencode 'step=15' > artifacts/32-up-range.json
           docker compose -f monitoring/compose.yml logs --no-color > artifacts/31-compose-logs.txt 2>&1
           docker compose -f monitoring/compose.yml down 2>&1 | tee artifacts/30-compose-down-final.txt
           exit 0
