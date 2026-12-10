@@ -17,7 +17,7 @@ q '100 * (1 - node_memory_MemAvailable_bytes{job="node"} / node_memory_MemTotal_
   > "$out/promql-$phase-vm-ram.json"
 q '100 * sum by (name) (rate(container_cpu_usage_seconds_total{job="cadvisor",name!=""}[1m]))' \
   > "$out/promql-$phase-container-cpu.json"
-q 'container_memory_working_set_bytes{job="cadvisor",name!=""} / 1024 / 1024' \
+q 'sum by (name) (container_memory_working_set_bytes{job="cadvisor",name!=""}) / 1024 / 1024' \
   > "$out/promql-$phase-container-ram.json"
 
 {

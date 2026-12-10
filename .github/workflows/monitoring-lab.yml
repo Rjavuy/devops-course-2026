@@ -54,6 +54,8 @@ jobs:
           set -eo pipefail
           docker compose -f monitoring/compose.yml up -d 2>&1 | tee artifacts/04-compose-up.txt
           docker compose -f monitoring/compose.yml ps | tee artifacts/05-compose-ps.txt
+          docker compose -f monitoring/compose.yml ps --format 'table {{.Name}}\t{{.Status}}' \
+            | tee artifacts/05b-ps-compact.txt
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:9090/-/ready >/dev/null 2>&1; then break; fi
             sleep 2
@@ -133,6 +135,8 @@ jobs:
           set -eo pipefail
           docker compose -f monitoring/compose.yml stop node-exporter 2>&1 | tee artifacts/14-stop-node-exporter.txt
           docker compose -f monitoring/compose.yml ps -a | tee artifacts/15-compose-ps-incident.txt
+          docker compose -f monitoring/compose.yml ps -a --format 'table {{.Name}}\t{{.Status}}' \
+            | tee artifacts/15b-ps-incident-compact.txt
           sleep 50
           bash monitoring/ci/collect.sh incident
           python3 monitoring/ci/capture.py incident

@@ -37,7 +37,8 @@ QUERIES = {
         '100 * sum by (name) (rate(container_cpu_usage_seconds_total{job="cadvisor",name!=""}[1m]))'
     ),
     "container-ram": (
-        'container_memory_working_set_bytes{job="cadvisor",name!=""} / 1024 / 1024'
+        'sum by (name) (container_memory_working_set_bytes{job="cadvisor",name!=""})'
+        ' / 1024 / 1024'
     ),
 }
 
@@ -88,7 +89,7 @@ async def prometheus_shots(page):
     await page.wait_for_timeout(4000)
     await page.screenshot(path=f"{OUT}/prom-targets-{PHASE}.png", full_page=True)
 
-    await page.goto(f"{PROMETHEUS}/query?g0.expr=up&g0.tab=0", wait_until="domcontentloaded")
+    await page.goto(f"{PROMETHEUS}/query?g0.expr=up&g0.tab=1", wait_until="domcontentloaded")
     await page.wait_for_timeout(4500)
     await page.screenshot(path=f"{OUT}/prom-query-up-{PHASE}.png", full_page=True)
 
@@ -102,7 +103,7 @@ async def prometheus_shots(page):
 
     if PHASE in ("baseline", "during", "after"):
         for name, expr in QUERIES.items():
-            url = f"{PROMETHEUS}/query?g0.expr={quote(expr, safe='')}&g0.tab=0"
+            url = f"{PROMETHEUS}/query?g0.expr={quote(expr, safe='')}&g0.tab=1"
             await page.goto(url, wait_until="domcontentloaded")
             await page.wait_for_timeout(4000)
             await page.screenshot(path=f"{OUT}/prom-{name}-{PHASE}.png", full_page=True)
